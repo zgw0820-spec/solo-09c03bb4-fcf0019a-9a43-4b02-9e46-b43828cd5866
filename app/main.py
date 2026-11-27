@@ -16,10 +16,19 @@ from typing import Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import config
 from .db import row_to_obj
 from .jobs import CompactionBusy
+from .replay import (
+    DEFAULT_BATCH_SIZE,
+    MAX_BATCH_SIZE,
+    MAX_SPEED,
+    MIN_SPEED,
+    replay_ndjson,
+    resolve_snapshot,
+)
 from .runtime import runtime
 from .schemas import CompactRequest, LogIn
 from .seed import create_sample_db
@@ -103,6 +112,7 @@ def root() -> dict:
             "append_log": "POST /logs",
             "get_log": "GET /logs/{id}",
             "stream_logs": "GET /logs/stream?from_id=1&to_id=100&chunk_size=500",
+            "replay_logs": "GET /logs/replay?from_id=108001&to_id=108005&speed=10",
             "compact": "POST /admin/compact",
             "compaction_receipt": "GET /admin/compactions/{id}",
             "generations": "GET /admin/generations",
@@ -250,6 +260,142 @@ def stream_logs(
             lease.close()
 
     return LeaseStreamingResponse(ndjson_generator(), headers=headers, lease=lease)
+
+
+# --------------------------------------------------------------------------- #
+# Logs: timestamp-paced replay
+# --------------------------------------------------------------------------- #
+def _first_param(params: dict, *names: str) -> object:
+    for name in names:
+        value = params.get(name)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _parse_int_param(params: dict, names: tuple[str, ...], default: Optional[int], label: str) -> Optional[int]:
+    raw = _first_param(params, *names)
+    if raw is None:
+        return default
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    try:
+        text = str(raw).strip()
+        return int(text)
+    except (ValueError, TypeError):
+        # Tolerate integral floats such as 3.0 / "3.0".
+        try:
+            value = float(str(raw).strip())
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=f"{label} must be an integer, got {raw!r}") from exc
+        if value.is_integer():
+            return int(value)
+        raise HTTPException(status_code=422, detail=f"{label} must be an integer, got {raw!r}")
+
+
+def _parse_float_param(params: dict, names: tuple[str, ...], default: float, label: str) -> float:
+    raw = _first_param(params, *names)
+    if raw is None:
+        return default
+    try:
+        return float(str(raw).strip())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=f"{label} must be a number, got {raw!r}") from exc
+
+
+@app.api_route(
+    "/logs/replay",
+    methods=["GET", "POST"],
+    tags=["logs"],
+    summary="Replay an id range as paced NDJSON ordered by log timestamp",
+)
+@app.api_route("/api/logs/replay", methods=["GET", "POST"], include_in_schema=False)
+@app.api_route("/replay", methods=["GET", "POST"], include_in_schema=False)
+@app.api_route("/api/replay", methods=["GET", "POST"], include_in_schema=False)
+async def replay_logs(request: Request):
+    """Replay historical logs with their original (scaled) cadence.
+
+    Parameters (query string or JSON body; several alias names accepted):
+
+    * ``from_id`` / ``start_id`` / ``start`` - first id (default 1)
+    * ``to_id`` / ``end_id`` / ``end`` - last id (default: committed max at
+      request acceptance; never includes rows committed after acceptance)
+    * ``speed`` / ``rate`` / ``speed_factor`` - playback multiplier, 1..10
+    * ``batch_size`` / ``chunk_size`` - bounded keyset page size (advanced)
+
+    Output is one JSON log object per NDJSON line, ordered by ``(ts, id)``.
+    Adjacent lines are spaced ``(ts[i]-ts[i-1])/speed`` seconds measured from
+    the actual completion of the previous send; a stalled client never causes
+    burst catch-up.  No SQLite read transaction or generation lease is held
+    while waiting/sending, so appends, compaction, swap and reclamation proceed
+    normally during a replay.
+    """
+    # Merge JSON/form body (POST) with query parameters; query wins.
+    params: dict[str, object] = {}
+    if request.method == "POST":
+        ctype = request.headers.get("content-type", "").lower()
+        body: object = None
+        if "application/json" in ctype:
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=422, detail=f"invalid JSON body: {exc}") from exc
+        elif "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
+            try:
+                form = await request.form()
+                body = dict(form)
+            except Exception:  # noqa: BLE001
+                body = None
+        if isinstance(body, dict):
+            params.update(body)
+    params.update(dict(request.query_params))
+
+    from_id = _parse_int_param(
+        params, ("from_id", "start_id", "from", "start", "after_id"), 1, "from_id"
+    )
+    to_id = _parse_int_param(
+        params, ("to_id", "end_id", "to", "end", "before_id"), None, "to_id"
+    )
+    speed = _parse_float_param(
+        params, ("speed", "speed_factor", "rate", "multiplier"), 1.0, "speed"
+    )
+    batch_size = _parse_int_param(
+        params, ("batch_size", "chunk_size", "page_size", "limit"),
+        DEFAULT_BATCH_SIZE, "batch_size",
+    )
+
+    if from_id is None or from_id < 1:
+        raise HTTPException(status_code=422, detail="from_id must be >= 1")
+    if to_id is not None and to_id < 1:
+        raise HTTPException(status_code=422, detail="to_id must be >= 1")
+    if to_id is not None and to_id < from_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"to_id ({to_id}) must be >= from_id ({from_id})",
+        )
+    if not (MIN_SPEED <= speed <= MAX_SPEED):
+        raise HTTPException(
+            status_code=422,
+            detail=f"speed must be between {MIN_SPEED:g} and {MAX_SPEED:g}, got {speed:g}",
+        )
+    if batch_size is None or not (1 <= batch_size <= MAX_BATCH_SIZE):
+        raise HTTPException(
+            status_code=422,
+            detail=f"batch_size must be between 1 and {MAX_BATCH_SIZE}",
+        )
+
+    # Acceptance-time committed watermark: short lease, released immediately.
+    # Lazy startup also supports TestClient usage without a lifespan context.
+    await run_in_threadpool(runtime.startup)
+    snapshot = await run_in_threadpool(resolve_snapshot, from_id, to_id)
+
+    generator = replay_ndjson(
+        snapshot,
+        speed=speed,
+        batch_size=batch_size,
+        is_disconnected=request.is_disconnected,
+    )
+    return StreamingResponse(generator, headers=snapshot.headers())
 
 
 @app.get("/logs/{log_id}", tags=["logs"])

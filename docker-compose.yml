@@ -46,3 +46,22 @@ services:
     entrypoint: ["python", "/app/scripts/demo_requests.py"]
     environment:
       BASE: http://gateway-compactor:8000
+
+  # Optional one-shot REPLAY demo:
+  #   docker compose --profile replay-demo up --build replay-demo
+  # It prints timestamped arrivals so the ts_delta / SPEED intervals show.
+  replay-demo:
+    profiles: ["replay-demo"]
+    image: gateway-log-compactor:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      gateway-compactor:
+        condition: service_healthy
+    entrypoint: ["python", "/app/scripts/demo_replay.py"]
+    environment:
+      BASE: http://gateway-compactor:8000
+      # Bundled sample rows are ~7s log-time apart; 10x -> ~0.7s arrivals.
+      SPEED: "10"
+      N: "5"

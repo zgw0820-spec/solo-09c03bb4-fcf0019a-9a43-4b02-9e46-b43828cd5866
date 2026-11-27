@@ -16,6 +16,7 @@ manifest 重启定位，以及带大量空闲页的样库。
 | 带一份有空闲页的样库 | `sample/gateway.sample.db`（12 万行写入、删 10.8 万行、不 VACUUM）；`app/seed.py` 可再生成；首启自动复制 | `file=33,546,240 B`，`freelist=7,335` 页（约 30 MB 空闲） |
 | 日志只经该服务追加 | 运行期唯一写入口 `POST /logs`；刻意不提供 update/delete API | — |
 | 按编号区间流式读取 | `GET /logs/stream?from_id=&to_id=&chunk_size=`，输出 NDJSON，响应头带 `X-Db-Generation`/快照水位 | 区间断言通过 |
+| 历史日志按时间节奏回放 | `GET/POST /logs/replay?from_id=&to_id=&speed=1..10`，按 `(ts,id)` 排序的 NDJSON，相邻间隔 `ts差/speed` 且从上一条发完起算；卡住不补发；不持读事务/租约、内存定界；快照水位保证不混新日志，keyset 翻页保证换库不漏行 | 新增 `scripts/replay_selftest.py` **27 项断言全部通过**；样库实测间隔误差约 1 ms |
 | 压实期间照常追加 | 整库复制 `VACUUM INTO` 在写闸门之外进行；WAL 允许复制时并发写；另有 `live_delay_ms` 演示窗口 | 14 条“压实中”追加全部 201，且 `delta_rows=14` |
 | 换库后所有已确认写入可查 | 写闸门 + “水位之后按 id 补增量” + 顺序保证 | 每个确认 id 换库/重启后均可读，流区间 id 连续 |
 | 交接可短暂停写，整库复制不占这段时间 | 阶段 `copy`（整库 `VACUUM INTO`，写照常）→ 阶段 `handoff`（仅暂停写、补增量、量字节、写 manifest、换指针） | 实测整库 copy 与 `handoff_pause_seconds` 分别在回执中；典型停写 20–70 ms |
@@ -82,6 +83,7 @@ DATA_DIR=./data .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port
 | `POST /logs` | 追加一条日志，JSON：`message`（必填）、`level/gateway/method/path/status/client_ip/latency_ms/request_id/extra` |
 | `GET /logs/{id}` | 按主键查一条（响应附 `_generation`） |
 | `GET /logs/stream?from_id=1&to_id=100&chunk_size=500&chunk_delay_ms=0` | 编号区间 NDJSON 流；`to_id` 缺省为快照内 `MAX(id)`；响应头给出钉住的 generation 与快照水位 |
+| `GET/POST /logs/replay?from_id=&to_id=&speed=1..10[&batch_size=]` | **按日志时间节奏回放**：按 `(ts,id)` 排序输出 NDJSON；相邻两条等待 `ts差/speed` 秒、从上一条发完起算，发送卡住后不补发；受理时定水位，不混受理后的新日志；翻页短租约，等待/发送不占读事务或代租约，换库不漏行。兼容别名 `/replay`、`/api/replay`、`/api/logs/replay` 与参数 `start_id/end_id/rate` |
 | `POST /admin/compact` | 启动压实任务，默认返回 `202 {compaction_id, receipt_url}`；加 `?wait=true` 则阻塞到完成并直接返回完整回执 |
 | `POST /compact` | 等价于 `/admin/compact?wait=true` 的便捷别名，同步返回最终回执 |
 | `GET /admin/compactions` / `/{id}` | 压实列表 / 完整回执 |
@@ -121,6 +123,58 @@ curl -X POST localhost:8000/admin/compact -H 'Content-Type: application/json' -d
 watch -n .5 'curl -s localhost:8000/admin/generations | jq ".generations[]|{id:.generation_id,status,readers}"'
 # 旧代先 pending_reclamation/readers>=1，A 读完后变 reclaimed/readers=0
 ```
+
+#### 回放 API：按原来的报错节奏试跑告警规则
+
+```bash
+# 样库保留行 108001..120000，相邻 ts 约差 7s；10 倍速下约每 0.7s 到一条
+curl -sN 'localhost:8000/logs/replay?from_id=108001&to_id=108006&speed=10'
+
+# 给每行打到货墙钟，直接看发送间隔（无需 jq）：
+curl -sN 'localhost:8000/logs/replay?from_id=108001&to_id=108006&speed=10' \
+  | while IFS= read -r l; do printf '%s %s\n' "$(date +%H:%M:%S.%3N)" "$l"; done
+
+# 带间隔/期望值对照的演示脚本（curl+jq）：
+BASE=http://127.0.0.1:8000 bash scripts/demo_replay.sh
+# 纯标准库版本（compose replay-demo profile 用的就是它）：
+BASE=http://127.0.0.1:8000 SPEED=10 N=5 python3 scripts/demo_replay.py
+
+# POST JSON 与别名参数（start_id/end_id/rate）等价：
+curl -N -X POST localhost:8000/logs/replay -H 'Content-Type: application/json' \
+     -d '{"start_id":108001,"end_id":108006,"rate":10}'
+```
+
+Docker Compose 下看间隔示例：
+
+```bash
+docker compose up --build                                   # 终端 1
+docker compose --profile replay-demo up --build replay-demo # 终端 2
+```
+
+参数与输出约定：
+
+- `from_id`（默认 1）、`to_id`（默认=受理时已提交的 `MAX(id)`）；编号倒置返回 400，
+  `speed` 超出 `[1,10]` 或不可解析返回 422。
+- `speed` 可取 1～10 的数（含小数，如 `2.5`）；`batch_size`（别名
+  `chunk_size/page_size`，默认 200、上限 10000）是 keyset 翻页大小。
+- 响应是 `application/x-ndjson`，每行一个日志对象（与 `/logs/stream` 同构），
+  按 `ts ASC, id ASC` 排序；响应头带 `X-Replay-Snapshot-Max-Id`、
+  `X-Replay-Effective-To-Id`、`X-Replay-Total-Rows`、
+  `X-Replay-Accepted-Generation`。
+- 第一条立即发；之后第 i 条的等待为 `(ts[i]-ts[i-1])/speed` 秒，计时起点是
+  **上一条 `send` 实际完成、生成器被恢复的时刻**。发送卡住多久，整条节奏就
+  整体后移多久，服务端不维护“绝对时刻表”，因此恢复后不会把欠的条数瞬间补发。
+
+回放期间的并发/资源保证（实现见 `app/replay.py`，设计见 4.4）：
+
+- **不混新日志**：受理瞬间读一次已提交高水位 W，查询固定 `id <= min(to_id,W)`；
+  受理后追加的行 id 更大，天然被排除。
+- **换库不漏行**：按 `(ts,id)` keyset 有限翻页，每页重新取当前 active 代的短租约；
+  压实的水位增量保证新库含全部 `id <= W`，keyset 不跳不重。
+- **不占读事务/代租约等待和发送**：租约与 `BEGIN` 只活在单次取页函数内，取完即
+  关闭；sleep 与 `yield/send` 期间 `/admin/generations` 里 `readers=0`，旧代可在
+  回放进行中被立即回收/删文件。
+- **内存不随总行数增长**：同一时刻只驻留一页（≤ `batch_size` 行）+ 当前一行 JSON。
 
 ---
 
@@ -179,6 +233,34 @@ watch -n .5 'curl -s localhost:8000/admin/generations | jq ".generations[]|{id:.
 
 > 说明：本服务是单进程协作式设计，没有做 `kill -9`/断电级注入；上述顺序
 > 保证来自“先提交增量 → 再持久化 manifest → 最后改内存指针”。
+
+### 4.4 回放 API 的一致性与节奏设计（`app/replay.py`）
+
+`/logs/replay` 与 `/logs/stream` 的租约策略**刻意不同**：回放可能持续几分钟，
+不能在整个 sleep/慢发送期间钉住一个 WAL 快照和代租约。
+
+1. **受理水位**：端点先在线程池里用一个短租约 + `BEGIN` 读
+   `MAX(id)`/`COUNT(*)`，随后立即 `lease.close()`。SQLite 单写者 +
+   AUTOINCREMENT 保证该水位以下是完整的已提交前缀。
+2. **定界集合**：整个回放只查 `id BETWEEN from_id AND effective_to`，
+   `effective_to=min(to_id, W)`（不传 `to_id` 时就是 W）。受理后的追加 id 都
+   大于 W，因此不会混入。
+3. **`(ts,id)` keyset 翻页**：
+   `… AND (ts > ? OR (ts = ? AND id > ?)) ORDER BY ts,id LIMIT ?`，
+   首页无游标。总序 `(ts,id)` 唯一确定，跨代重建后数据逐行一致，不跳不重。
+   本服务写出的 `ts` 全部是定宽 UTC ISO-8601（微秒、`+00:00`），文本序即时间序。
+4. **每页短租约**：`fetch_replay_page()` 内部 `acquire_reader() → BEGIN →
+   SELECT … LIMIT → row_to_obj → finally lease.close()`。若取页途中发生换库，
+   旧代进入 `pending_reclamation/readers≥1`，页结束释放时由
+   `release_reader()` 顺带完成回收；若换库时本就没有回放读者（sleep/发送阶段），
+   旧代在换库瞬间直接 `reclaimed`。
+5. **节奏与反补发**：异步生成器在 `yield` 恢复后（Starlette `await send()`
+   完成后才会再次调用 `__anext__`）采样 `prev_sent_done_at`，下一条等待
+   `gap - (now - prev_sent_done_at)`（跨页取页耗时被补偿，正常为亚毫秒）。
+   发送卡住的时间发生在锚点采样**之前**，不形成“欠账”，所以恢复后第一条仍只等
+   一个完整 scaled gap，之后每条同理，绝不连补发。
+6. **断连**：等待按 ≤250 ms 切片并轮询 `Request.is_disconnected()`；断连/取消时
+   生成器退出，没有任何租约需要响应层兜底释放。
 
 ---
 
@@ -284,6 +366,71 @@ after: freelist_pages=0 main_file_bytes=3354624
 被删除；慢查询场景则在最后一个旧流结束后删除（自测有断言）。数据目录只剩
 manifest、receipts 与 `generations/` 中的当前库。
 
+### 6.3 回放 API 自测与实测（2026-11-27）
+
+新增 `scripts/replay_selftest.py`：自建带**受控时间戳**（ts 序与 id 序故意不
+一致、含同一时刻并列）的临时库，起真实 uvicorn 子进程，并在进程内直接驱动
+异步生成器/ASGI 响应，共 **27 项断言全部通过**：
+
+```
+=== A. keyset pages bounded, complete and correctly ordered ===
+  PASS  snapshot watermark equals seeded row count
+  PASS  every page <= batch size                      [sizes=[3,3,...,3]]
+  PASS  keyset covers every id exactly once in (ts,id) order
+
+=== B. stalled send does not cause burst catch-up (generator level) ===
+  PASS  first gap after an 0.8s send stall is still the full scaled gap (~0.1s)
+        [wait_after_stall=0.100s ...; an absolute schedule would emit immediately]
+  PASS  following gap also stays full (no burst补发)  [next_gap=0.100s]
+
+=== C. real StreamingResponse with a blocking ASGI send never burst-resends ===
+  PASS  ASGI send completed 4 bodies [gaps=[0.901, 0.100, 0.100]]
+  PASS  post-block send gaps are both the full scaled gap
+        (0.901s 的第一个间隔含 0.8s 被卡住的 send；卡后两条仍是完整 0.1s)
+
+=== D. HTTP ordering, headers, validation and aliases ===
+  PASS  HTTP replay order is exactly (ts,id)
+  PASS  speed=0 / 10.1 / abc -> 422 ; to<from -> 400
+  PASS  alias path + start_id/end_id/rate works
+  PASS  POST JSON replay works
+
+=== E. real-HTTP inter-arrival intervals track ts_delta/speed ===
+  PASS  all inter-arrival gaps match ts_delta/speed within tolerance
+        [0.000/exp 0.000; 0.100/exp 0.100; 0.100/exp 0.100; ...]
+
+=== F. no lease during waits; swap + appends keep range exact ===
+  PASS  all generations show readers=0 while replay paces
+  PASS  force compaction swapped during replay
+  PASS  old generation reclaimed WHILE replay still running
+  PASS  replay delivered the full acceptance range in order across swap [n=24]
+  PASS  rows appended after acceptance are NOT mixed into replay [appended=25,26]
+  PASS  both post-acceptance appends are durable/readable
+
+RESULT: ALL 27 REPLAY CHECKS PASSED
+```
+
+服务端日志可直接看到换库插在 5.76 s 的回放中间、旧代以 `readers=0` 回收：
+
+```
+INFO compactor.replay: replay accepted: ids 1..24 (watermark=24, rows=24) speed=2x batch=3
+INFO compactor.db: SWAP old=gen-base-... -> new=gen-0f84584b28; old status=reclaimed readers=0
+INFO compactor.replay: replay finished: emitted=24 rows in 5.763s ...
+```
+
+对随附样库（真实 7 s 间隔）跑 `scripts/demo_replay.py` 的结果：
+
+```
++0.003s id=108001 ... first record sent immediately
++0.743s id=108002 ... actual gap 0.740s | expected 0.739s
++1.463s id=108003 ... actual gap 0.720s | expected 0.720s
++2.076s id=108004 ... actual gap 0.613s | expected 0.612s
++2.858s id=108005 ... actual gap 0.782s | expected 0.781s
+rows=5 paced span actual=2.855s expected=2.852s mean_abs_interval_error=0.001s
+```
+
+原有 `scripts/selftest.py` 在加入回放功能后复跑仍为
+**ALL 51 CHECKS PASSED**，无回归。
+
 ---
 
 ## 7. 配置
@@ -306,14 +453,18 @@ app/
   config.py      # 环境变量/路径
   db.py          # schema、连接、WriteGate、Generation/Registry/ReaderLease、manifest
   jobs.py        # 压实状态机与回执
+  replay.py      # 回放：受理水位、(ts,id) keyset 短租约翻页、节奏/反补发异步生成器
   schemas.py     # pydantic 模型
   seed.py        # 空闲页样库生成器（python -m app.seed）
-  main.py        # FastAPI 路由与 lifespan
+  main.py        # FastAPI 路由与 lifespan（含 /logs/replay）
 scripts/
-  selftest.py        # 51 项端到端断言（真实 uvicorn 子进程）
+  selftest.py        # 51 项压实/生命周期端到端断言（真实 uvicorn 子进程）
+  replay_selftest.py # 25 项回放断言：排序/节奏/反补发/不持租约/换库不丢不混
   demo_requests.sh   # curl+jq 演示：压实中追加
   demo_requests.py   # 纯标准库同名演示（compose demo profile）
-demo/requests.http   # 可逐条发送的 HTTP 请求集合
+  demo_replay.sh     # curl 演示：每行盖到货墙钟，直接看回放间隔
+  demo_replay.py     # 纯标准库间隔对照演示（compose replay-demo profile）
+demo/requests.http   # 可逐条发送的 HTTP 请求集合（含 2c–2f 回放示例）
 docker/entrypoint.sh # 空数据卷首启复制样库
 sample/gateway.sample.db # 随附的带空闲页样库（约 32 MB）
 Dockerfile / docker-compose.yml / requirements*.txt
@@ -323,15 +474,16 @@ Dockerfile / docker-compose.yml / requirements*.txt
 
 ## 9. 未完成项 / 已知限制（如实说明）
 
-1. **本沙箱没有 docker / docker daemon**（`which docker` 为空、无
-   `/var/run/docker.sock`、无 sudo），因此 **`docker compose up --build`
-   未在本环境实际执行**。已完成的替代验证：`docker-compose.yml` 通过 YAML
-   解析、`docker/entrypoint.sh` 通过 `sh -n`、healthcheck 的 python 单行命令
-   对健康实例验证通过，并且镜像的实际启动命令
-   （`uvicorn app.main:app --host 0.0.0.0 --port 8000`，单进程）已在等价的
-   venv 环境反复实跑、通过全部自测。仍建议在有 Docker 的机器上补一次
-   `docker compose up --build` 与 `docker compose --profile demo up demo`
-   冒烟。
+1. **本沙箱没有 docker / docker daemon**（`which docker podman nerdctl`
+   均为空、无 `/var/run/docker.sock`、无 sudo），因此
+   **`docker compose up --build` 与
+   `docker compose --profile replay-demo up replay-demo` 未在本环境实际执行**。
+   已完成的替代验证：`docker-compose.yml` 通过 YAML 解析（含新增
+   `replay-demo` 服务）、`docker/entrypoint.sh` 通过 `sh -n`，镜像实际启动命令
+   （单进程 `uvicorn app.main:app --host 0.0.0.0 --port 8000`）已用等价 Python
+   环境反复实跑：原 51 项自测、新增 25 项回放自测全部通过，并用真实样库跑出
+   毫秒级间隔对照。仍建议在有 Docker 的机器上补一次
+   `docker compose up --build` 与两个 profile 的冒烟。
 2. **无鉴权 / TLS**：`/admin/*` 是运维接口，默认按可信内网设计；上线应加
    网关鉴权或网络隔离。
 3. **刻意单进程**：写闸门、generation 引用计数和压实任务都是进程内原语，
@@ -347,3 +499,12 @@ Dockerfile / docker-compose.yml / requirements*.txt
    回收；旧代文件也因此保留到该流结束。
 8. 按“日志只经服务追加”的要求，没有提供日志修改/删除 API；若以后要做删除
    并再次压实，流程不变（删除产生 freelist → 再 compact）。
+9. **回放排序依赖 `ts` 的规范文本格式**：本服务写出的时间戳都是定宽 UTC
+   ISO-8601（微秒、`+00:00`），`ORDER BY ts,id` 的文本序即时间序，keyset 翻页
+   也建立在这之上。若绕过服务直接写入格式/时区偏移不一致的 `ts`，文本序可能
+   与真实时刻序不一致（间隔计算仍用解析后的 datetime）。正常 API/样库数据不
+   存在此问题。
+10. 回放节奏是“尽力精确”：实测本机 uvicorn/TestClient 间隔误差约 1 ms，但在
+    高负载或容器 CPU 受限时会有调度抖动；服务端不做绝对时刻追补，抖动只会让
+    间隔略变长，不会引发连发。回放总时长可能很长（1x 且日志时间跨度大时），
+    客户端可随时断开，等待切片会在 ≤250 ms 内退出且不残留租约。

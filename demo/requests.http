@@ -32,6 +32,31 @@ GET {{base}}/logs/stream?from_id=1&to_id=50&chunk_size=10
 ###     Response header `X-Db-Generation` shows the pinned generation.
 GET {{base}}/logs/stream?from_id=1&chunk_size=1&chunk_delay_ms=3000
 
+### 2c. REPLAY by log timestamp at 10x speed (NDJSON).
+###     Order is (ts, id); adjacent lines are spaced ts_delta/10 seconds
+###     measured from the previous send completion.  The bundled sample's
+###     retained rows are ~7s log-time apart -> ~0.7s wall arrivals.
+###     Response headers X-Replay-Snapshot-Max-Id / X-Replay-Total-Rows.
+GET {{base}}/logs/replay?from_id=108001&to_id=108006&speed=10
+
+### 2d. Replay at real speed (1x) — ~7s between lines on the sample DB.
+GET {{base}}/logs/replay?from_id=108001&to_id=108003&speed=1
+
+### 2e. POST JSON replay with parameter aliases (start_id/end_id/rate).
+POST {{base}}/logs/replay
+Content-Type: application/json
+
+{
+  "start_id": 108001,
+  "end_id": 108004,
+  "rate": 10
+}
+
+### 2f. Terminal command that prefixes every arriving line with wall time:
+###   curl -sN '{{base}}/logs/replay?from_id=108001&to_id=108006&speed=10' \
+###     | while IFS= read -r l; do printf '%s %s\n' "$(date +%H:%M:%S.%3N)" "$l"; done
+### Or run:  BASE={{base}} bash scripts/demo_replay.sh
+
 ### 3. START COMPACTION — keep the post-copy live window open 5s.
 ###    `live_delay_ms` is a bounded demo hook; during these 5s appends proceed.
 ###    -> 202 with compaction_id + receipt_url
