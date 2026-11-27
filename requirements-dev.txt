@@ -1,0 +1,3 @@
+-r requirements.txt
+# scripts/selftest.py drives a real uvicorn subprocess over HTTP.
+httpx==0.29.0

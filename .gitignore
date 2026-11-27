@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Runtime data (the bundled bloated sample lives in /sample)
+data/*
+!data/.gitkeep
+
+# Local test artifacts
+selftest-*.log
+/tmp/

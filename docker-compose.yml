@@ -1,0 +1,48 @@
+services:
+  gateway-compactor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gateway-log-compactor:dev
+    container_name: gateway-compactor
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_DIR: /app/data
+      # After the last reader of an old generation finishes, close handles and
+      # unlink the old db/wal/shm to actually reclaim disk. Set "false" to keep
+      # superseded generation files for audit (locks are released either way).
+      RECLAIM_DELETE_FILES: "true"
+      # Demo/test fault hooks stay off in a normal compose deployment.
+      ENABLE_FAULT_INJECTION: "false"
+      MAX_DELAY_MS: "30000"
+      LOG_LEVEL: INFO
+    volumes:
+      # SQLite database + manifest + receipts survive container restarts.
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+  # Optional one-shot demo:  docker compose --profile demo up demo
+  # It runs scripts/demo_requests.py (stdlib only) against the service and exits.
+  demo:
+    profiles: ["demo"]
+    image: gateway-log-compactor:dev
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      gateway-compactor:
+        condition: service_healthy
+    entrypoint: ["python", "/app/scripts/demo_requests.py"]
+    environment:
+      BASE: http://gateway-compactor:8000

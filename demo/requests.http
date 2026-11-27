@@ -1,0 +1,97 @@
+### ============================================================================
+### Gateway online compactor — demo requests
+### Use the REST Client / JetBrains HTTP client, or copy the curl lines.
+### Base URL (docker compose publishes http://127.0.0.1:8000)
+### ============================================================================
+
+@base = http://127.0.0.1:8000
+
+### 0. Health / active generation
+GET {{base}}/healthz
+
+### 0b. Stats BEFORE compaction — note main_file_bytes and freelist_pages
+GET {{base}}/admin/stats
+
+### 1. Append a log (logs are only written through this API)
+POST {{base}}/logs
+Content-Type: application/json
+
+{
+  "gateway": "gw-demo",
+  "level": "INFO",
+  "message": "hello from the demo collection",
+  "path": "/v1/logs",
+  "method": "POST",
+  "status": 201
+}
+
+### 2. Stream logs by id range as NDJSON (chunk via chunk_size)
+GET {{base}}/logs/stream?from_id=1&to_id=50&chunk_size=10
+
+### 2b. Slow stream that stays open across a swap (demo/test hook)
+###     Response header `X-Db-Generation` shows the pinned generation.
+GET {{base}}/logs/stream?from_id=1&chunk_size=1&chunk_delay_ms=3000
+
+### 3. START COMPACTION — keep the post-copy live window open 5s.
+###    `live_delay_ms` is a bounded demo hook; during these 5s appends proceed.
+###    -> 202 with compaction_id + receipt_url
+POST {{base}}/admin/compact
+Content-Type: application/json
+
+{
+  "live_delay_ms": 5000
+}
+
+### 3b. Append DURING compaction — run this repeatedly right after step 3.
+###     Every 201 acknowledged id must survive the swap.
+POST {{base}}/logs
+Content-Type: application/json
+
+{
+  "gateway": "gw-demo",
+  "message": "appended while compaction was copying",
+  "extra": {
+    "source": "requests.http"
+  }
+}
+
+### 3c. Example concurrent loop for a terminal:
+### for i in $(seq 1 20); do \
+###   curl -s -X POST {{base}}/logs -H 'Content-Type: application/json' \
+###        -d "{\"message\":\"mid-compact-$i\"}" -o /dev/null; sleep 0.2; \
+### done
+
+### 4. Poll the compaction receipt (before/after bytes, delta, timings)
+@cid = replace-with-compaction-id
+GET {{base}}/admin/compactions/{{cid}}
+
+### 4b. List all compaction receipts
+GET {{base}}/admin/compactions
+
+### 5. Verify acknowledged ids via range stream after swap
+GET {{base}}/logs/stream?from_id=120001&to_id=120020
+
+### 6. Generations: active / pending_reclamation / reclaimed + reader counts
+GET {{base}}/admin/generations
+
+### 7. Stats AFTER compaction — main_file_bytes dropped sharply
+GET {{base}}/admin/stats
+
+### 8. (test-only, needs ENABLE_FAULT_INJECTION=true) force another swap so a
+###    compact DB can still demonstrate pending_reclamation -> reclaimed.
+POST {{base}}/admin/compact
+Content-Type: application/json
+
+{
+  "force_swap": true
+}
+
+### 9. (test-only) inject a failure immediately before manifest/switch.
+###    The original DB keeps serving; the candidate is discarded.
+POST {{base}}/admin/compact
+Content-Type: application/json
+
+{
+  "fault": "before_switch",
+  "live_delay_ms": 500
+}
